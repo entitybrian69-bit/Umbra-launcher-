@@ -1,0 +1,52 @@
+host: x86_64
+compiler: cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+run: 45154120833
+commit: f6ea860da1edeb3a8347e6538da0cabcb6c72998
+
+fog: wall at arm's length fills 4096 of 4096 pixels, 0 are the clear colour
+
+PASS raster (524 checks)
+PASS worldzip (619 checks)
+  ws: 3 slices for 16 chunks, worst 333 us
+
+PASS worldstream (692 checks)
+cost: world meshes to 1896 quads, 3792 triangles, batches 11376/0/0
+
+cost: floor top quads 225 covering x 0..14 z 0..14
+
+cost: roof faces of the sealed pocket 36
+
+cost: frame pixels opaque 62017, overdraw 2066 permille over 30011 distinct pixels, drawn triangles 3792
+
+cost: overdraw emit order 2066 permille (62017 shaded over 30011 pixels), nearest-first 1002 permille (30088 shaded)
+
+PASS cost (705 checks)
+all modules passed
+c-host: goose_exit returned 0
+
+jr: grass tint 51,174,128 from the jar's colormap
+jr: blocks drawn from a model 1493022, faces 207649, blocks whose blockstate had no model 0
+jr: vertices 206220, triangles 103110, batches 248826/33162/27342
+jr: bounds x 0..48 y -64..76 z 0..48, camera 37 blocks out, looking at y 58
+jr: drawn triangles 103110 of 103110, clipped 0
+jr: pixels opaque 1365153, cutout 273624, blended 15082, discarded by the alpha test 0
+jr: overdraw 8406 permille per pixel (1653859 shaded fragments over 196725 distinct pixels)
+jr: wrote build/world-fake.ppm
+jr: coverage 853 permille of the frame (196725 of 230400 px), sky 33675
+jr: hues green 159170, blue 3437, brown 27675, pale 0, other 6443, dark 52339, missing-tile magenta 0
+jr: atlas texels compared with the jar's PNGs: 6144 sampled, 0 differ
+jr: PASS - a world drawn with the jar's own models and textures
+== picture: build/world-fake.png (48126 bytes)
+PASS: the picture has structure (no reference to compare with)
+
+== the game-files flow ==
+gamefiles: id 26.3 type release released 2026-09-15T11:23:02+00:00 | latest release 26.3
+gamefiles: version json https://example.invalid/26.3.json
+gamefiles: version json sha1 f788c07844e2819fb6e71a38e229b0ae0845d316
+gamefiles: client jar https://piston-data.mojang.com/v1/objects/e877b6a07acd633fb3bb475002175cec036e7b87/client.jar
+gamefiles: client jar 41483720 bytes, sha1 e877b6a07acd633fb3bb475002175cec036e7b87
+gamefiles: wrong jar refused: the file is 641742 bytes, the pin says 41483720
+gamefiles: import refused: the file is 641742 bytes, the pin says 41483720
+gamefiles: jar path /data/user/0/org.umbra.client/files/client.jar
+gamefiles: downloading says: Downloading the game's files... 50% / 19 of 39 MB from Mojang
+PASS gamefiles (33 checks)

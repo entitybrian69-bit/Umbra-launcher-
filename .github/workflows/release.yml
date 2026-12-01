@@ -1,0 +1,374 @@
+name: release
+# Gate 7: publish, then prove the published bytes by downloading them again.
+#
+# The job that publishes is not the job that verifies: verification fetches every
+# asset from its public URL, requires HTTP 200, and compares the SHA-256 with the
+# one just built. The result is committed as RELEASE_VERIFY.txt, because job logs
+# are not readable from the environment that drives this project.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish (must already exist)'
+        required: true
+
+jobs:
+  apk:
+    name: Build the APK for the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build the pinned Goose compiler
+        run: tools/pin_goose.sh
+      - name: Generate the Goose core as C
+        run: GOOSE=build/bin/goose tools/gen_core.sh
+      - name: Compile-check the shared C (both branches)
+        run: bash tools/check_c.sh
+      - name: One version, or refuse to build a release
+        # The header said 0.3.10 while the core said 0.3.9 on the morning this was
+        # added. A release tag names a version, so a tree that disagrees with itself
+        # must not produce the binaries that carry the name.
+        run: bash tools/check_version.sh --tag "${{ github.event.inputs.tag || github.ref_name }}"
+      - name: Report and pick the NDK
+        run: |
+          NDK=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)
+          if [ -z "$NDK" ]; then
+            yes | sdkmanager --licenses > /dev/null 2>&1 || true
+            sdkmanager --install "ndk;27.2.12479018"
+            NDK=$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)
+          fi
+          echo "using NDK at $NDK"
+          echo "UMBRA_NDK_VERSION=$(basename "$NDK")" >> "$GITHUB_ENV"
+      - name: Set build metadata
+        run: echo "UMBRA_GIT_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Gradle assembleRelease
+        working-directory: android
+        env:
+          GOOSE: ${{ github.workspace }}/build/bin/goose
+        run: |
+          set -o pipefail
+          chmod +x ../tools/gen_core.sh
+          # Dependency resolution flakes: run 43690301844 failed to fetch
+          # kotlin-stdlib-jdk8 from Maven Central with nothing else wrong. Two
+          # attempts, the second with refreshed dependencies, and the log tail
+          # goes out as annotations because job logs are not readable here.
+          args=(--no-daemon --stacktrace)
+          attempt=1
+          while :; do
+            if gradle assembleRelease "${args[@]}" > /tmp/gradle.log 2>&1; then
+              break
+            fi
+            if [ "$attempt" -ge 2 ]; then
+              { grep -A15 "What went wrong" /tmp/gradle.log | head -30
+                grep -nE "error:|undefined reference|FAILED|Could not resolve|not found" /tmp/gradle.log | head -25
+              } | while IFS= read -r line; do echo "::error title=gradle::${line//\%/%25}"; done
+              exit 1
+            fi
+            echo "::warning title=gradle::attempt $attempt failed; retrying with refreshed dependencies"
+            attempt=$((attempt + 1))
+            args+=(--refresh-dependencies)
+            sleep 10
+          done
+          tail -12 /tmp/gradle.log
+          echo "::notice title=gradle::assembleRelease succeeded on attempt $attempt"
+      - name: Collect the APK
+        run: |
+          set -e
+          APK=$(find android -name '*.apk' | head -1)
+          [ -n "$APK" ] || { echo "::error title=apk::gradle produced no APK"; exit 1; }
+          mkdir -p dist
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cp "$APK" "dist/umbra-${TAG#v}-arm64.apk"
+          (cd dist && sha256sum *.apk | tee SHA256SUMS)
+          file "dist/umbra-${TAG#v}-arm64.apk" || true
+          echo "::notice title=apk::$(cd dist && sha256sum *.apk)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-apk
+          path: dist/*
+
+  pc-linux:
+    name: Linux x64 binary for the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the pinned Goose compiler
+        run: tools/pin_goose.sh
+      - name: Build and run the self-test
+        run: |
+          set -o pipefail
+          mkdir -p dist
+          GOOSE=build/bin/goose CC=gcc OUT=build/pc/umbra_headless tools/build_pc.sh | tee pc-selftest.txt
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cp build/pc/umbra_headless "dist/umbra-${TAG#v}-linux-x64"
+          chmod +x dist/*
+          (cd dist && sha256sum * | tee SHA256SUMS)
+          echo "::notice title=linux-x64::$(cd dist && sha256sum * | tr '\n' ' ')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-pc-linux
+          path: dist/*
+
+  pc-windows:
+    # The same commands the `pc` workflow runs, on a Windows runner: the released
+    # .exe is one that executed natively, not a cross-compile nobody started.
+    name: Windows x64 binary for the release
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Build and run (MSYS2 UCRT64)
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export GOOSE_CMAKE_GENERATOR=Ninja
+          tools/pin_goose.sh
+          GOOSE=build/bin/goose.exe tools/gen_core.sh
+          mkdir -p dist
+          GOOSE=build/bin/goose.exe CC=gcc OUT=build/pc/umbra_headless.exe tools/build_pc.sh | tee pc-selftest.txt
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cp build/pc/umbra_headless.exe "dist/umbra-${TAG#v}-windows-x64.exe"
+          (cd dist && sha256sum * | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-pc-windows
+          path: dist/*
+
+  publish-and-verify:
+    name: Publish, then download every asset again and check it
+    needs: [apk, pc-linux, pc-windows]
+    runs-on: ubuntu-latest
+    # 30, not 20. The evidence commit at the end retries a rejected push ten times with
+    # growing waits (up to ~9 minutes) because nine jobs push to one branch, and until
+    # this job's evidence actually went to a branch that budget was never spent. Run
+    # 44487807384 spent it: the verify and wine steps took their usual few minutes, the
+    # push fought with the branch's other committers, and the job was cancelled at
+    # 20m10s with the release already published and its verification unsaved.
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+      - name: Collect the assets
+        run: |
+          set -e
+          mkdir -p dist
+          cp assets/release-apk/* dist/
+          cp assets/release-pc-linux/* dist/
+          cp assets/release-pc-windows/* dist/
+          rm -f dist/SHA256SUMS
+          ls -l dist
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          # Which branch holds this release's evidence: the first remote branch
+          # that contains the tag and is not the default branch, else the default
+          # branch. Deciding it here keeps a session branch name out of the repo.
+          BRANCH=$(git branch -r --contains "$TAG^{commit}" 2>/dev/null \
+                   | grep -v 'HEAD' | sed 's|^ *origin/||' \
+                   | grep -v "^${{ github.event.repository.default_branch }}$" | head -1)
+          [ -n "$BRANCH" ] || BRANCH="${{ github.event.repository.default_branch }}"
+          echo "EVIDENCE_BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          echo "evidence branch: $BRANCH"
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+      - name: Create the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          NOTES=/tmp/notes.md
+          {
+            echo "Umbra $TAG — a pre-release. It installs on a phone and draws a world;"
+            echo "it is not Minecraft and it cannot open a world yet."
+            echo
+            sed 's/^/  /' docs/PHONE_TEST.md | sed 's/^  //'
+            echo
+            echo "Built by run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            # The known defects go in the release itself, not only in the repository: a
+            # pre-release is a rollback point, and the point of a rollback point is to say
+            # what it was. `KNOWN_ISSUES.md` holds the long version; this is the part a
+            # person deciding whether to install it needs.
+            echo
+            echo "## What is known to be wrong in this build"
+            echo
+            sed -n '/^## Release notes: the block that ships with every pre-release/,/^## /p' \
+                KNOWN_ISSUES.md | sed '1d;$d'
+          } > "$NOTES"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # A release that already exists is added to, never replaced: a working
+            # download must never be swapped for a broken one.
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Umbra $TAG (pre-release)" \
+              --notes-file "$NOTES" \
+              --prerelease
+          fi
+      # Step 1 of the brief, published: the world the world gate generated is the world a
+      # fresh install walks in, and it ships as an asset rather than inside the APK. The
+      # step refuses a zip that is not a settled save and pins the digest into the source,
+      # so the build that accepts a download names the bytes it will accept.
+      #
+      # A world asset missing is not a failed release: the app falls back to its file
+      # picker and says why, so this warns rather than failing the job. What *would* be
+      # wrong is failing the release of a working APK because a large asset timed out.
+      - name: Publish the sample world from the world gate (never committed)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          # The world gate's artifact, if this run has one. A release run has not
+          # generated a world itself, so it reads the newest one the gate left behind --
+          # or skips, loudly, and the app falls back to the picker.
+          mkdir -p /tmp/world
+          if ! gh run list --workflow=world.yml --status=success --limit 1 \
+                --json databaseId --jq '.[0].databaseId' > /tmp/world/run.txt 2>/dev/null; then
+            echo "::warning title=world::could not ask for the world gate's last run; the release has no sample world"
+            echo "    (the app's world screen falls back to the file picker, and says so)"
+            exit 0
+          fi
+          RUNID="$(cat /tmp/world/run.txt)"
+          if [ -z "$RUNID" ]; then
+            echo "::warning title=world::no successful world gate run; the release has no sample world"
+            exit 0
+          fi
+          echo "world: the gate's last successful run is $RUNID"
+          if ! gh run download "$RUNID" -n world-evidence -D /tmp/world/e 2>/dev/null; then
+            echo "::warning title=world::the gate's evidence artifact could not be downloaded"
+            exit 0
+          fi
+          # The gate zips the save it settled. Take the zip, not the evidence, when both
+          # are there; a run that did not zip one leaves the release without a world.
+          ZIP="$(find /tmp/world -name '*.zip' -type f | head -1 || true)"
+          if [ -z "$ZIP" ]; then
+            echo "::warning title=world::the gate's artifact holds no world zip"
+            ls -l /tmp/world/e || true
+            exit 0
+          fi
+          echo "world: publishing $(ls -l "$ZIP" | awk '{print $5}') bytes from $ZIP"
+          bash tools/release_world.sh "$TAG" "$ZIP"
+          echo "world: this release carries the world, and the pin is in the source:"
+          grep -E "UM_WORLD_(TAG|BYTES|SHA256)" goose/core/sampleworld.goose || true
+          # The pin moved, and the source is the record: commit it to the evidence branch
+          # so the next build reads the digest this release published.
+          git add -f goose/core/sampleworld.goose
+          REQUIRE_EVIDENCE=0 bash tools/commit_evidence.sh \
+            "ci: pin the sample world published by $TAG [skip ci]" || true
+
+      - name: Verify by downloading every asset from its public URL
+        run: |
+          bash tools/verify_release.sh "$TAG" dist RELEASE_VERIFY.txt
+
+      - name: Run the binaries that were just downloaded
+        run: |
+          set -uo pipefail
+          OUT=RELEASE_VERIFY.txt
+          FAILED=0
+          LINUX=$(ls dist/downloaded/*-linux-x64 2>/dev/null | head -1)
+          WIN=$(ls dist/downloaded/*-windows-x64.exe 2>/dev/null | head -1)
+          # A binary that was not downloaded is a verification that did not happen, and a
+          # verification that did not happen must not pass. Run 44234179264 went green in
+          # this section while every check it was supposed to make was skipped: `ls` found
+          # nothing, the branch for "no binary" was not the one taken, and `FAILED` stayed
+          # 0 through all of it. Each `[ -n ... ]` now has an `else` that says so.
+          if [ -n "$LINUX" ]; then
+            chmod +x "$LINUX"
+            "$LINUX" > /tmp/linux-run.log 2>&1 || true
+            if grep -qE "PASS: [0-9]+ checks, 0 failures" /tmp/linux-run.log; then
+              echo "linux: the downloaded binary passed its self-test" | tee -a "$OUT"
+            else
+              echo "linux: the downloaded binary FAILED" | tee -a "$OUT"
+              tail -5 /tmp/linux-run.log | tee -a "$OUT"
+              FAILED=1
+            fi
+          else
+            echo "linux: no downloaded binary to run -- the assets were not verified by execution, so this release is UNPROVEN" | tee -a "$OUT"; FAILED=1
+          fi
+          if [ -n "$WIN" ]; then
+            # Wine is a coarse stand-in for Windows, but it is execution: a
+            # binary that does not start under wine is not a Windows binary.
+            #
+            # `sudo apt-get install -y wine` with no package list is a no-op on
+            # ubuntu-latest -- it answers "Unable to locate package" and the `|| true`
+            # hid that, which is how run 44234179264 skipped this section and passed.
+            # `apt-get update` first, and the answer is checked rather than assumed.
+            sudo apt-get update -qq >/dev/null 2>&1 || true
+            sudo apt-get install -y -qq wine64 >/dev/null 2>&1 \
+                || sudo apt-get install -y -qq wine >/dev/null 2>&1 || true
+            WINE=$(command -v wine64 || command -v wine || true)
+            if [ -n "$WINE" ]; then
+              "$WINE" "$WIN" > /tmp/wine.log 2>&1 || true
+              if grep -qE "PASS: [0-9]+ checks, 0 failures" /tmp/wine.log; then
+                echo "windows: the downloaded .exe ran under wine and passed its self-test" | tee -a "$OUT"
+              else
+                echo "windows: the downloaded .exe did not pass under wine -- this release is UNPROVEN" | tee -a "$OUT"
+                tail -5 /tmp/wine.log | tee -a "$OUT"
+                FAILED=1
+              fi
+            else
+              # Not a pass and not a silence: the Windows binary was not executed, so the
+              # claim "it runs" cannot be made. This is the branch run 44234179264 should
+              # have taken (wine is not installed on ubuntu-latest and `apt-get install`
+              # there has no package list), and it now fails the job instead of passing.
+              echo "windows: wine is unavailable, so the .exe was not executed -- this release is UNPROVEN for Windows" | tee -a "$OUT"
+              FAILED=1
+            fi
+          else
+            echo "windows: no downloaded .exe to run -- this release is UNPROVEN for Windows" | tee -a "$OUT"; FAILED=1
+          fi
+          if [ "$FAILED" = 1 ]; then
+            {
+              echo
+              echo "RESULT: FAIL - the assets were re-downloaded and their sha256 matched, but at"
+              echo "least one of them was not executed on the platform it was built for. A"
+              echo "release whose binaries nobody ran is not verified."
+            } >> "$OUT"
+          fi
+          exit "$FAILED"
+
+      - name: Commit the verification to the branch that holds this release
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p evidence/release
+          cp RELEASE_VERIFY.txt "evidence/release/${TAG}.txt" 2>/dev/null || true
+          git add -f RELEASE_VERIFY.txt evidence/release
+          # The verification text is also uploaded as this job's artifact, so a push that
+          # loses a race is not a lost record -- it is a record in one place instead of
+          # two. That is why this one commit gets a short retry budget: the publication
+          # is already done, and a job cancelled at its timeout saves nothing at all.
+          UMBRA_EVIDENCE_ATTEMPTS=4 REQUIRE_EVIDENCE=1 \
+            bash tools/commit_evidence.sh "ci: release verification for $TAG from run $GITHUB_RUN_ID [skip ci]" "$EVIDENCE_BRANCH"
